@@ -879,32 +879,93 @@ class Downloader:
                     yield segment
                     segment = {}
 
-    def _download_hls_target(
-        self,
+    @staticmethod
+    def _get_hls_audio_url(base_url: str, playlist: str, group_id: str | None) -> str | None:
+        """Find the playlist of a separately delivered audio track.
+
+        Returns None if the audio is already part of the video stream.
+
+        >>> playlist = '''
+        ... #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Audio, fr",DEFAULT=NO,URI="fr.m3u8"
+        ... #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Audio, de",DEFAULT=YES,URI="de.m3u8"
+        ... #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="b",NAME="muxed",DEFAULT=YES
+        ... '''
+        >>> Downloader._get_hls_audio_url("https://example.com/x/index.m3u8", playlist, "a")
+        'https://example.com/x/de.m3u8'
+        >>> Downloader._get_hls_audio_url("https://example.com/x/index.m3u8", playlist, "b")
+        >>> Downloader._get_hls_audio_url("https://example.com/x/index.m3u8", playlist, None)
+        """
+        renditions: list[dict[str, str]] = []
+        for line in playlist.splitlines():
+            if group_id and line.startswith("#EXT-X-MEDIA:"):
+                attributes = {k: v.strip('"') for k, v in re.findall(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)', line)}
+                if attributes.get("TYPE") == "AUDIO" and attributes.get("GROUP-ID") == group_id:
+                    renditions.append(attributes)
+
+        # prefer the default track, otherwise keep the order of the playlist
+        renditions.sort(key=lambda a: a.get("DEFAULT") != "YES")
+        if renditions and renditions[0].get("URI"):
+            return urllib.parse.urljoin(base_url, renditions[0]["URI"])
+        return None
+
+    @staticmethod
+    def _select_hls_stream(
         m3u8_segments: list[dict[str, Any]],
-        temp_dir_path: Path,
-        base_url: str,
         quality_preference: tuple[str, str, str],
-    ) -> Path:
+    ) -> dict[str, Any]:
         hls_index_segments = sorted(
             [s for s in m3u8_segments if "mp4a" not in s.get("codecs", {}) and s.get("bandwidth")],
             key=lambda s: s.get("bandwidth", 0),
         )
 
         # select the wanted stream
-        if quality_preference[0] == "_hd":
+        if quality_preference[0] == "url_http_hd":
             designated_index_segment = hls_index_segments[-1]
-        elif quality_preference[0] == "_small":
+        elif quality_preference[0] == "url_http_small":
             designated_index_segment = hls_index_segments[0]
         else:
             designated_index_segment = hls_index_segments[len(hls_index_segments) // 2]
 
-        designated_index_file = next(iter(self._download_files(temp_dir_path, [designated_index_segment["url"]])))
         logger.debug(
             "Selected HLS bandwidth is %d (available: %s).",
             designated_index_segment["bandwidth"],
             ", ".join(str(s["bandwidth"]) for s in hls_index_segments),
         )
+        return designated_index_segment
+
+    def _download_hls_with_ffmpeg(self, video_url: str, audio_url: str, temp_dir_path: Path) -> Path | None:
+        """Download separate video and audio streams and join them without re-encoding."""
+        ffmpeg_binary = shutil.which("ffmpeg")
+        if not ffmpeg_binary:
+            logger.error(
+                "Cannot download %s: video and audio are separate streams and ffmpeg is required to join them.",
+                self.label,
+            )
+            return None
+
+        output_path = temp_dir_path / "ffmpeg_output.mp4"
+        # Partial requests need to be disabled, they fail for the byte range playlists used by ARTE.
+        input_options = ["-http_seekable", "0", "-rw_timeout", "60000000", "-i"]
+        command = [ffmpeg_binary, "-nostdin", "-y", "-loglevel", "warning"]
+        command += [*input_options, video_url, *input_options, audio_url]
+        command += ["-map", "0:v:0", "-map", "1:a:0", "-c", "copy", output_path.as_posix()]
+
+        logger.info("Downloading %s using ffmpeg.", self.label)
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        # ffmpeg skips missing segments and still returns 0, don't accept incomplete files
+        if result.returncode != 0 or "Failed to open segment" in result.stdout:
+            logger.error("ffmpeg failed for %s: %s", self.label, result.stdout.strip())
+            return None
+
+        return output_path
+
+    def _download_hls_target(
+        self,
+        designated_index_segment: dict[str, Any],
+        temp_dir_path: Path,
+        base_url: str,
+    ) -> Path:
+        designated_index_file = next(iter(self._download_files(temp_dir_path, [designated_index_segment["url"]])))
 
         # get stream segments
         hls_target_segments = list(self._get_m3u8_segments(base_url, designated_index_file))
@@ -1092,11 +1153,24 @@ class Downloader:
 
             elif show_file_extension == ".m3u8":
                 m3u8_segments = list(self._get_m3u8_segments(show_url, show_file_path))
+                stream_file_path: Path | None
+                stream_file_extension = ".ts"
                 if any("codecs" in s for s in m3u8_segments):
-                    ts_file_path = self._download_hls_target(m3u8_segments, temp_path, show_url, quality)
+                    stream = self._select_hls_stream(m3u8_segments, quality)
+                    playlist = show_file_path.read_text(encoding="utf-8")
+                    audio_url = self._get_hls_audio_url(show_url, playlist, stream.get("audio"))
+                    if audio_url:
+                        stream_file_path = self._download_hls_with_ffmpeg(stream["url"], audio_url, temp_path)
+                        stream_file_extension = ".mp4"
+                    else:
+                        stream_file_path = self._download_hls_target(stream, temp_path, show_url)
                 else:
-                    ts_file_path = self._download_m3u8_target(m3u8_segments, temp_path)
-                final_show_file = self._move_to_user_target(ts_file_path, target, show_file_name, ".ts", "show")
+                    stream_file_path = self._download_m3u8_target(m3u8_segments, temp_path)
+                if not stream_file_path:
+                    return None
+                final_show_file = self._move_to_user_target(
+                    stream_file_path, target, show_file_name, stream_file_extension, "show"
+                )
                 if not final_show_file:
                     return None
 

@@ -96,6 +96,7 @@ Requirements:
 
 - python3.12 or later
 - everything in pyproject.toml
+- ffmpeg (optional, for streams with separate audio like those from ARTE)
 
 The easiest way is to install using pip:
 
