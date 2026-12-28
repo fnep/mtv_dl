@@ -59,6 +59,9 @@ from typer_config import use_yaml_config
 
 CHUNK_SIZE = 128 * 1024
 
+# codec prefixes of audio and subtitles in the CODECS attribute of HLS playlists
+HLS_NON_VIDEO_CODECS = ("mp4a", "mp3", "ac-3", "ec-3", "ac-4", "opus", "flac", "alac", "dts", "stpp", "wvtt")
+
 if (default_config_file := Path("~/.mtv_dl.yml").expanduser()).exists():
     CONFIG_FILE: Path | None = default_config_file
 else:
@@ -858,21 +861,34 @@ class Downloader:
         return False
 
     @staticmethod
+    def _parse_m3u8_attributes(line: str) -> dict[str, str | int]:
+        """Parse the attribute list of a playlist tag.
+
+        Quoted values may contain commas and always stay strings.
+
+        >>> Downloader._parse_m3u8_attributes('#EXT-X-STREAM-INF:BANDWIDTH=42,CODECS="mp4a.40.2,avc1.4d401f",AUDIO="1"')
+        {'bandwidth': 42, 'codecs': 'mp4a.40.2,avc1.4d401f', 'audio': '1'}
+        """
+        # see http://archive.is/Pe9Pt#section-4.2
+        attributes: dict[str, str | int] = {}
+        for key, value in re.findall(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)', line.partition(":")[2]):
+            value = value.strip()
+            if value.startswith('"'):
+                attributes[key.lower()] = value.strip('"')
+            else:
+                attributes[key.lower()] = int(value) if value.isdecimal() else value
+        return attributes
+
+    @staticmethod
     def _get_m3u8_segments(base_url: str, m3u8_file_path: Path) -> Iterator[dict[str, Any]]:
         with m3u8_file_path.open("r+", encoding="utf-8") as fh:
             segment: dict[str, Any] = {}
             for line in fh:
-                if not line:
+                if not line.strip():
                     continue
                 elif line.startswith("#EXT-X-STREAM-INF:"):
                     # see http://archive.is/Pe9Pt#section-4.3.4.2
-                    segment = {m.group(1).lower(): m.group(2).strip() for m in re.finditer(r"([A-Z-]+)=([^,]+)", line)}
-                    for key, value in segment.items():
-                        if value[0] in ('"', "'") and value[0] == value[-1]:
-                            segment[key] = value[1:-1]
-                        else:
-                            with suppress(ValueError):
-                                segment[key] = int(value)
+                    segment = Downloader._parse_m3u8_attributes(line)
 
                 elif not line.startswith("#"):
                     segment["url"] = urllib.parse.urljoin(base_url, line.strip())
@@ -895,28 +911,61 @@ class Downloader:
         >>> Downloader._get_hls_audio_url("https://example.com/x/index.m3u8", playlist, "b")
         >>> Downloader._get_hls_audio_url("https://example.com/x/index.m3u8", playlist, None)
         """
-        renditions: list[dict[str, str]] = []
+        renditions: list[dict[str, str | int]] = []
         for line in playlist.splitlines():
             if group_id and line.startswith("#EXT-X-MEDIA:"):
-                attributes = {k: v.strip('"') for k, v in re.findall(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)', line)}
-                if attributes.get("TYPE") == "AUDIO" and attributes.get("GROUP-ID") == group_id:
+                attributes = Downloader._parse_m3u8_attributes(line)
+                if attributes.get("type") == "AUDIO" and attributes.get("group-id") == group_id:
                     renditions.append(attributes)
 
         # prefer the default track, otherwise keep the order of the playlist
-        renditions.sort(key=lambda a: a.get("DEFAULT") != "YES")
-        if renditions and renditions[0].get("URI"):
-            return urllib.parse.urljoin(base_url, renditions[0]["URI"])
+        renditions.sort(key=lambda a: a.get("default") != "YES")
+        if renditions and renditions[0].get("uri"):
+            return urllib.parse.urljoin(base_url, str(renditions[0]["uri"]))
         return None
+
+    @staticmethod
+    def _is_audio_only_hls_stream(stream: dict[str, Any]) -> bool:
+        """Check if a stream is known to have no video.
+
+        CODECS is optional, a stream without it is assumed to have video.
+
+        >>> Downloader._is_audio_only_hls_stream({"codecs": "mp4a.40.2"})
+        True
+        >>> Downloader._is_audio_only_hls_stream({"codecs": "mp4a.40.2,avc1.4d401f"})
+        False
+        >>> Downloader._is_audio_only_hls_stream({"bandwidth": 42})
+        False
+        """
+        codecs = [c.strip().lower() for c in str(stream.get("codecs", "")).split(",") if c.strip()]
+        return bool(codecs) and "resolution" not in stream and all(c.startswith(HLS_NON_VIDEO_CODECS) for c in codecs)
 
     @staticmethod
     def _select_hls_stream(
         m3u8_segments: list[dict[str, Any]],
         quality_preference: tuple[str, str, str],
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
+        """Select the video stream for the wanted quality.
+
+        Returns None if the playlist has no video stream.
+
+        >>> streams = [
+        ...     {"bandwidth": 3, "codecs": "mp4a.40.2,avc1.4d401f"},
+        ...     {"bandwidth": 1, "codecs": "mp4a.40.2"},
+        ...     {"bandwidth": 2},
+        ... ]
+        >>> Downloader._select_hls_stream(streams, ("url_http_hd", "url_http", "url_http_small"))["bandwidth"]
+        3
+        >>> Downloader._select_hls_stream(streams, ("url_http_small", "url_http", "url_http_hd"))["bandwidth"]
+        2
+        >>> Downloader._select_hls_stream(streams[1:2], ("url_http", "url_http_hd", "url_http_small"))
+        """
         hls_index_segments = sorted(
-            [s for s in m3u8_segments if "mp4a" not in s.get("codecs", {}) and s.get("bandwidth")],
-            key=lambda s: s.get("bandwidth", 0),
+            [s for s in m3u8_segments if s.get("bandwidth") and not Downloader._is_audio_only_hls_stream(s)],
+            key=lambda s: s["bandwidth"],
         )
+        if not hls_index_segments:
+            return None
 
         # select the wanted stream
         if quality_preference[0] == "url_http_hd":
@@ -1153,11 +1202,15 @@ class Downloader:
 
             elif show_file_extension == ".m3u8":
                 m3u8_segments = list(self._get_m3u8_segments(show_url, show_file_path))
+                playlist = show_file_path.read_text(encoding="utf-8")
                 stream_file_path: Path | None
                 stream_file_extension = ".ts"
-                if any("codecs" in s for s in m3u8_segments):
+                # only master playlists have this tag, it's required for every stream
+                if any(line.startswith("#EXT-X-STREAM-INF:") for line in playlist.splitlines()):
                     stream = self._select_hls_stream(m3u8_segments, quality)
-                    playlist = show_file_path.read_text(encoding="utf-8")
+                    if not stream:
+                        logger.error("No HLS video stream found for %s.", self.label)
+                        return None
                     audio_url = self._get_hls_audio_url(show_url, playlist, stream.get("audio"))
                     if audio_url:
                         stream_file_path = self._download_hls_with_ffmpeg(stream["url"], audio_url, temp_path)
